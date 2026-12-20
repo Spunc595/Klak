@@ -1,3 +1,6 @@
+use crate::nnue::{
+    Accumulatori, Rete, accumulatori_dopo, crea_accumulatori, valuta_da_accumulatori, valuta_nnue,
+};
 use crate::ripetizione::{chiave, quante_volte};
 use crate::valutazione::{valore_ruolo, valuta};
 use shakmaty::{CastlingMode, Chess, Color, Move, Position, Role};
@@ -49,6 +52,13 @@ fn punteggio_mossa(m: &Move) -> i32 {
     score
 }
 
+fn puo_passare(pos: &Chess, profondita: i32) -> bool {
+    let board = pos.board();
+    // Pezzi di chi muove, tolti pedoni e re.
+    let pezzi = board.by_color(pos.turn()) & !board.pawns() & !board.kings();
+    !pos.is_check() && profondita >= 5 && !pezzi.is_empty()
+}
+
 // Quiescenza: quando la profondità è finita non si valuta subito.
 // Si continuano a guardare solo catture e promozioni, finché la posizione è calma.
 // Altrimenti si valuterebbe nel mezzo di uno scambio (per esempio dopo aver
@@ -60,6 +70,8 @@ fn quiescenza(
     beta: i32,
     q_nodes: &mut u64,
     orologio: &mut Orologio,
+    rete: Option<&Rete>,
+    acc: Option<&Accumulatori>,
 ) -> i32 {
     *q_nodes += 1;
     controlla(orologio, *q_nodes);
@@ -76,7 +88,17 @@ fn quiescenza(
     // quindi il suo punteggio non può essere peggiore della valutazione della posizione.
     // Sotto scacco invece non si può stare fermi: bisogna parare.
     if !in_check {
-        stand_pat = segno * valuta(pos);
+        // Con la rete si usa la NNUE, altrimenti la valutazione classica.
+        let punti = match (rete, acc) {
+            (Some(r), Some(a)) => {
+                let veloce = valuta_da_accumulatori(r, a, pos.turn());
+                // Solo in debug: il valore incrementale deve essere uguale a quello da zero.
+                debug_assert_eq!(veloce, valuta_nnue(r, pos));
+                veloce
+            }
+            _ => valuta(pos),
+        };
+        stand_pat = segno * punti;
         // Già abbastanza buono da far tagliare l'avversario.
         if stand_pat >= beta {
             return beta;
@@ -122,9 +144,18 @@ fn quiescenza(
 
         legal_moves_count += 1;
         let dopo = pos.clone().play(m).unwrap();
+        let figlio = accumulatori_dopo(rete, acc, pos.turn(), &m);
         // Negamax: il punteggio dell'avversario si cambia di segno,
         // e la finestra (alfa, beta) si gira.
-        let valore = -quiescenza(&dopo, -beta, -alfa, q_nodes, orologio);
+        let valore = -quiescenza(
+            &dopo,
+            -beta,
+            -alfa,
+            q_nodes,
+            orologio,
+            rete,
+            figlio.as_ref(),
+        );
         // Tempo finito: il risultato non vale più, si esce.
         if orologio.fermo {
             return 0;
@@ -159,11 +190,15 @@ fn mossa_migliore(
     q_nodes: &mut u64,
     orologio: &mut Orologio,
     killer: &mut Vec<Option<Move>>,
+    rete: Option<&Rete>,
+    acc: Option<&Accumulatori>,
 ) -> (Option<Move>, i32) {
     let mut alfa = -INFINITO;
     let mut migliore_mossa = None;
     for m in pos.legal_moves() {
         let dopo = pos.clone().play(m).unwrap();
+        // Gli accumulatori del figlio: una copia aggiornata con la mossa.
+        let figlio = accumulatori_dopo(rete, acc, pos.turn(), &m);
         // La nuova posizione entra nella storia, per riconoscere le ripetizioni.
         storia.push(chiave(&dopo));
         // Beta alla radice è INFINITO: non c'è nessuno da far tagliare.
@@ -177,6 +212,9 @@ fn mossa_migliore(
             q_nodes,
             orologio,
             killer,
+            false,
+            rete,
+            figlio.as_ref(),
         );
         // Finita la mossa si toglie la posizione dalla storia.
         storia.pop();
@@ -215,10 +253,20 @@ fn punteggio_uci(punteggio: i32, profondita: i32) -> String {
 // La ricerca a tempo (deepening iterativo): si cerca a profondità 1, poi 2, poi 3...
 // finché il tempo non basta più. Si tiene sempre la mossa dell'ultima
 // profondità finita.
-pub fn cerca_con_tempo(pos: &Chess, secondi: f64, storia: &mut Vec<u64>) -> Option<Move> {
+pub fn cerca_con_tempo(
+    pos: &Chess,
+    secondi: f64,
+    storia: &mut Vec<u64>,
+    rete: Option<&Rete>,
+) -> Option<Move> {
     let inizio = Instant::now();
     let mut s_nodes = 0;
     let mut q_nodes = 0;
+    // Gli accumulatori della radice si calcolano da zero, una volta sola.
+    let radice = match rete {
+        Some(r) => Some(crea_accumulatori(r, pos)),
+        None => None,
+    };
     let mut migliore = None;
     let mut profondita = 1;
     // Mossa migliore della profondità prima, e quante volte di fila è rimasta uguale.
@@ -257,6 +305,8 @@ pub fn cerca_con_tempo(pos: &Chess, secondi: f64, storia: &mut Vec<u64>) -> Opti
             &mut q_nodes,
             &mut orologio,
             &mut killer,
+            rete,
+            radice.as_ref(),
         );
         // Fermati a metà profondità: si butta il risultato e vale quella prima.
         if orologio.fermo {
@@ -311,6 +361,9 @@ fn cerca(
     q_nodes: &mut u64,
     orologio: &mut Orologio,
     killer: &mut Vec<Option<Move>>,
+    dopo_nulla: bool,
+    rete: Option<&Rete>,
+    acc: Option<&Accumulatori>,
 ) -> i32 {
     *s_nodes += 1;
     controlla(orologio, *s_nodes);
@@ -330,7 +383,7 @@ fn cerca(
 
     // Profondità finita: si passa alla quiescenza.
     if profondita <= 0 {
-        return quiescenza(pos, alfa, beta, q_nodes, orologio);
+        return quiescenza(pos, alfa, beta, q_nodes, orologio, rete, acc);
     }
     let mut mosse = pos.legal_moves();
     // Nessuna mossa: matto se sotto scacco, altrimenti stallo (patta).
@@ -340,6 +393,34 @@ fn cerca(
             return -MATTO - profondita;
         } else {
             return 0;
+        }
+    }
+
+    // Mossa nulla: si passa il turno; se anche così si arriva a beta, si taglia.
+    if !dopo_nulla && puo_passare(pos, profondita) {
+        if let Ok(dopo) = pos.clone().swap_turn() {
+            storia.push(chiave(&dopo));
+            let valore = -cerca(
+                &dopo,
+                profondita - 1 - 2,
+                -beta,
+                -beta + 1,
+                storia,
+                s_nodes,
+                q_nodes,
+                orologio,
+                killer,
+                true,
+                rete,
+                acc,
+            );
+            storia.pop();
+            if orologio.fermo {
+                return 0;
+            }
+            if valore >= beta {
+                return beta;
+            }
         }
     }
 
@@ -354,6 +435,8 @@ fn cerca(
 
     for m in mosse {
         let dopo = pos.clone().play(m).unwrap();
+        // Gli accumulatori del figlio: una copia aggiornata con la mossa.
+        let figlio = accumulatori_dopo(rete, acc, pos.turn(), &m);
         storia.push(chiave(&dopo));
         // negamax: si inverte il segno e la finestra
         let valore = -cerca(
@@ -366,6 +449,9 @@ fn cerca(
             q_nodes,
             orologio,
             killer,
+            false,
+            rete,
+            figlio.as_ref(),
         );
         storia.pop();
         if orologio.fermo {

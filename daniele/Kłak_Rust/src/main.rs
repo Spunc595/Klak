@@ -1,4 +1,5 @@
 mod libro;
+mod nnue;
 mod ricerca;
 mod ripetizione;
 mod valutazione;
@@ -20,12 +21,18 @@ fn main() {
     let mut storia: Vec<u64> = Vec::new();
     // Il libro si carica una volta sola, all'avvio.
     let aperture = libro::carica(&percorso_libro());
+    // Le opzioni UCI. La NNUE è spenta di default.
+    let mut usa_nnue = false;
+    // La rete caricata. Senza rete resta None.
+    let mut rete: Option<nnue::Rete> = None;
 
     for riga in stdin.lock().lines() {
         let riga = riga.unwrap();
         if riga == "uci" {
-            println!("id name Kłak v1.3.2");
+            println!("id name Kłak v2.0.0");
             println!("id author Daniele Marpino");
+            println!("option name UseNNUE type check default false");
+            println!("option name EvalFile type string default <empty>");
             println!("uciok");
         } else if riga == "isready" {
             println!("readyok");
@@ -86,7 +93,9 @@ fn main() {
                 println!("info string libro {}", mossa);
                 println!("bestmove {}", mossa);
             } else {
-                let migliore = cerca_con_tempo(&pos, secondi, &mut storia);
+                // La rete si usa solo se l'opzione è accesa e la rete è stata caricata.
+                let rete_attiva = if usa_nnue { rete.as_ref() } else { None };
+                let migliore = cerca_con_tempo(&pos, secondi, &mut storia, rete_attiva);
                 match migliore {
                     Some(m) => println!("bestmove {}", m.to_uci(CastlingMode::Standard)),
                     // nessuna mossa (matto o stallo): 0000 vuol dire "nessuna mossa" in UCI
@@ -94,6 +103,36 @@ fn main() {
                 }
             }
         // Da qui in poi i comandi servono solo a me per fare le prove.
+        } else if riga.starts_with("setoption") {
+            let parole: Vec<&str> = riga.split_whitespace().collect();
+            // Formato: setoption name NOME value VALORE. Il valore può avere spazi.
+            if parole.len() >= 5 {
+                let nome = parole[2];
+                let valore = parole[4..].join(" ");
+                if nome == "UseNNUE" {
+                    usa_nnue = valore == "true";
+                } else if nome == "EvalFile" {
+                    // Si prova a leggere il file: se non va, il motore resta acceso e senza rete.
+                    rete = nnue::leggi_rete(&valore);
+                    if rete.is_some() {
+                        println!("info string rete caricata");
+                    } else {
+                        println!("info string rete non caricata: {}", valore);
+                    }
+                }
+                println!("info string opzione {} = {}", nome, valore);
+            }
+        } else if riga == "nnue" {
+            if let Some(r) = &rete {
+                let acc = nnue::crea_accumulatori(r, &pos);
+                println!(
+                    "nnue {} {}",
+                    nnue::valuta_nnue(r, &pos),
+                    nnue::valuta_da_accumulatori(r, &acc, pos.turn())
+                );
+            } else {
+                println!("nessuna rete caricata");
+            }
         } else if riga == "debug" {
             println!("{:?} {}", pos.turn(), pos.legal_moves().len());
         } else if riga == "chiave" {
